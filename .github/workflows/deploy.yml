@@ -9,7 +9,7 @@ on:
 
 jobs:
   test:
-    name: Pruebas automatizadas
+    name: Pruebas automatizacion
     runs-on: ubuntu-latest
 
     services:
