@@ -1,5 +1,7 @@
+# app/models/reserva.py
 from datetime import datetime
 from app.database.database import db
+
 
 class Reserva(db.Model):
 
@@ -40,6 +42,11 @@ class Reserva(db.Model):
     estado = db.Column(
         db.String(20),
         default="Pendiente"
+    )
+
+    observaciones = db.Column(
+        db.String(255),
+        nullable=True
     )
 
     fecha_creacion = db.Column(
