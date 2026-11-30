@@ -1,4 +1,5 @@
 # .github/workflows/deploy.yml
+#ulyima prueba
 name: CI/CD ParkLink Backend
 
 on:
@@ -9,7 +10,7 @@ on:
 
 jobs:
   test:
-    name: Pruebas automatizacion
+    name: Pruebas automatizadas
     runs-on: ubuntu-latest
 
     services:
