@@ -1,0 +1,323 @@
+name: 03 - Scheduled Migrations
+
+on:
+  # Disparo automático (ventana de mantenimiento)
+  schedule:
+    # GitHub usa UTC. 08:00 UTC = 03:00 Bogotá (UTC-5, sin horario de verano).
+    - cron: "0 8 * * 0"
+
+  # Disparo manual desde Actions -> Run workflow
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Entorno donde migrar"
+        type: choice
+        options: [staging, production]
+        default: staging
+      target_revision:
+        description: "Revisión Alembic destino (head = la más reciente)"
+        type: string
+        default: head
+      dry_run:
+        description: "Solo mostrar el SQL, sin aplicar nada"
+        type: boolean
+        default: false
+      allow_contract:
+        description: "Permitir operaciones destructivas (fase CONTRACT: DROP, RENAME...)"
+        type: boolean
+        default: false
+
+# Evita que dos migraciones corran a la vez sobre el mismo entorno.
+concurrency:
+  group: migrations-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    name: Migrar BD (${{ inputs.environment || 'production' }})
+    runs-on: ubuntu-latest
+    # El environment decide qué secrets se usan y si se exige aprobación.
+    environment: ${{ inputs.environment || 'production' }}
+    timeout-minutes: 45
+
+    env:
+      ENVIRONMENT: ${{ inputs.environment || 'production' }}
+      TARGET: ${{ inputs.target_revision || 'head' }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+      ALLOW_CONTRACT: ${{ inputs.allow_contract && 'true' || 'false' }}
+      APP_DIR: /opt/flaskapp
+      SERVICE: miapi
+      HEALTH_URL: http://127.0.0.1:8000/health
+      BACKUP_RETENTION_DAYS: "30"
+      S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+    steps:
+      - name: "0 · Preparar conexión SSH"
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          # --- Llave privada (permisos 600 o ssh se niega a usarla) ---
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$EC2_SSH_KEY" > "$RUNNER_TEMP/key"
+
+          # --- known_hosts: así ssh sabe que habla con NUESTRO servidor ---
+          if [ -n "$EC2_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$EC2_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          else
+            echo "::warning::EC2_KNOWN_HOSTS no está configurado; se escanea la llave del host en vivo."
+            ssh-keyscan -H "$EC2_HOST" > "$RUNNER_TEMP/known_hosts" 2>/dev/null
+          fi
+
+          # --- Nombre del backup de ESTA ejecución ---
+          BK_FILE="$APP_DIR/backups/scheduled-$(date -u +%Y%m%d-%H%M%S)-run${GITHUB_RUN_ID}.sql.gz"
+          echo "BK_FILE=$BK_FILE" >> "$GITHUB_ENV"
+          echo "REMOTE=$RUNNER_TEMP/remote.sh" >> "$GITHUB_ENV"
+
+          cat > "$RUNNER_TEMP/prelude.sh" <<'PRELUDE'
+          set -euo pipefail
+          cd "$APP_DIR/app"
+
+          # Cargar variables de la app (.env es de root, por eso sudo)
+          set -a; source <(sudo cat "$APP_DIR/.env"); set +a
+          FLASK="$APP_DIR/venv/bin/flask"
+          PY="$APP_DIR/venv/bin/python"
+
+          # Credenciales MySQL en un archivo temporal con permisos 600.
+          MYCNF=$(mktemp); chmod 600 "$MYCNF"
+          trap 'rm -f "$MYCNF"' EXIT
+
+          DB_NAME=$("$PY" - "$MYCNF" <<'PY'
+          import os, sys
+          from sqlalchemy.engine import make_url
+          u = make_url(os.environ["DATABASE_URL"])
+          with open(sys.argv[1], "w") as f:
+              f.write("[client]\n")
+              f.write(f"user={u.username}\n")
+              f.write(f"password=\"{u.password or ''}\"\n")
+              f.write(f"host={u.host or '127.0.0.1'}\n")
+              f.write(f"port={u.port or 3306}\n")
+          print(u.database)
+          PY
+          )
+
+          # Funciones de ayuda
+          db_exec() { mysql --defaults-extra-file="$MYCNF" "$DB_NAME" "$@"; }
+          db_dump() {
+            mysqldump --defaults-extra-file="$MYCNF" \
+              --single-transaction --routines --triggers --no-tablespaces "$DB_NAME"
+          }
+
+          # Health check con reintentos: la app puede tardar en arrancar.
+          health_check() {
+            for i in $(seq 1 12); do
+              if curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null; then
+                echo "Health OK (intento $i)"; return 0
+              fi
+              echo "Health aún no responde (intento $i/12)..."; sleep 5
+            done
+            return 1
+          }
+          PRELUDE
+
+          cat > "$RUNNER_TEMP/remote.sh" <<'REMOTE_SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          {
+            for v in "$@"; do printf 'export %s=%q\n' "$v" "${!v}"; done
+            cat "$RUNNER_TEMP/prelude.sh"
+            cat
+          } | ssh -i "$RUNNER_TEMP/key" \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            -o ServerAliveInterval=30 \
+            "$EC2_USER@$EC2_HOST" 'bash -s'
+          REMOTE_SH
+          chmod +x "$RUNNER_TEMP/remote.sh"
+
+          "$REMOTE" APP_DIR HEALTH_URL <<'SCRIPT'
+          echo "Conectado a $(hostname). BD: $DB_NAME"
+          SCRIPT
+
+      - name: "1 · Revisar pendientes y guardia expand/contract"
+        id: check
+        run: |
+          set -euo pipefail
+          "$REMOTE" APP_DIR HEALTH_URL TARGET DRY_RUN ALLOW_CONTRACT <<'SCRIPT' | tee "$RUNNER_TEMP/check.log"
+          CURRENT=$($FLASK db current 2>/dev/null | awk '{print $1}' | tail -1)
+          HEAD=$($FLASK db heads | awk '{print $1}' | tail -1)
+          echo "Revisión actual : ${CURRENT:-ninguna}"
+          echo "Revisión head   : $HEAD"
+          echo "Revisión destino: $TARGET"
+
+          # (a) ¿Ya estamos al día?
+          if [ "$TARGET" = "head" ] && [ "$CURRENT" = "$HEAD" ]; then
+            echo "Sin migraciones pendientes. Nada que hacer."
+            echo "OUT pending=false"; exit 0
+          fi
+          if [ "$TARGET" = "$CURRENT" ]; then
+            echo "La BD ya está en la revisión destino."
+            echo "OUT pending=false"; exit 0
+          fi
+
+          # (b) SQL que se ejecutaría. Alembic lo genera sin tocar la BD.
+          SQL=$($FLASK db upgrade "${CURRENT:-base}:$TARGET" --sql 2>/dev/null)
+
+          # (c) GUARDIA: operaciones propias de la fase CONTRACT.
+          DESTRUCTIVE=$(echo "$SQL" | grep -Ein \
+            'DROP[[:space:]]+(TABLE|COLUMN|VIEW)|RENAME[[:space:]]|CHANGE[[:space:]]+(COLUMN[[:space:]]+)?`?[a-z_]+`?[[:space:]]+`?[a-z_]+|MODIFY[[:space:]]|TRUNCATE|DELETE[[:space:]]+FROM' \
+            || true)
+
+          if [ -n "$DESTRUCTIVE" ]; then
+            echo ""
+            echo "Se detectaron operaciones DESTRUCTIVAS (fase CONTRACT):"
+            echo "$DESTRUCTIVE"
+            echo ""
+            if [ "$ALLOW_CONTRACT" != "true" ]; then
+              echo "ABORTADO: el cron y las corridas normales solo aplican EXPAND."
+              echo "Si el código ya NO usa lo que se va a borrar, vuelve a correr"
+              echo "manualmente con allow_contract = true."
+              exit 1
+            fi
+            echo "allow_contract=true -> se permite continuar (bajo responsabilidad de quien lo lanzó)."
+          else
+            echo "Solo cambios aditivos (EXPAND). OK."
+          fi
+
+          # (d) Dry run: mostrar el SQL y no hacer nada más.
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "===== SQL (DRY RUN) ====="
+            echo "$SQL"
+            echo "========================="
+          fi
+          echo "OUT pending=true"
+          SCRIPT
+
+          grep '^OUT ' "$RUNNER_TEMP/check.log" | sed 's/^OUT //' >> "$GITHUB_OUTPUT"
+
+      - name: "2 · Modo mantenimiento ON (detener app)"
+        id: maint
+        if: steps.check.outputs.pending == 'true' && env.DRY_RUN == 'false'
+        run: |
+          "$REMOTE" APP_DIR HEALTH_URL SERVICE <<'SCRIPT'
+          sudo systemctl stop "$SERVICE"
+          echo "App '$SERVICE' detenida. Estado: $(systemctl is-active "$SERVICE" || true)"
+          SCRIPT
+
+      - name: "3 · Backup de la base de datos"
+        id: backup
+        if: steps.maint.outcome == 'success'
+        run: |
+          "$REMOTE" APP_DIR HEALTH_URL BK_FILE S3_BUCKET <<'SCRIPT'
+          mkdir -p "$(dirname "$BK_FILE")"
+
+          # (a) Dump. pipefail hace que un fallo de mysqldump falle todo el paso.
+          db_dump | gzip > "$BK_FILE"
+
+          # (b) Verificaciones
+          gzip -t "$BK_FILE"
+          [ "$(stat -c%s "$BK_FILE")" -gt 1024 ] \
+            || { echo "Backup sospechosamente pequeño"; exit 1; }
+          gunzip -c "$BK_FILE" | tail -1 | grep -q "Dump completed" \
+            || { echo "El dump no terminó correctamente"; exit 1; }
+          echo "Backup OK: $BK_FILE ($(du -h "$BK_FILE" | cut -f1))"
+
+          # (c) Copia externa a S3 (opcional pero muy recomendado)
+          if [ -n "$S3_BUCKET" ]; then
+            aws s3 cp "$BK_FILE" "$S3_BUCKET/$(basename "$BK_FILE")" --only-show-errors
+            echo "Copia subida a $S3_BUCKET"
+          else
+            echo "AVISO: BACKUP_S3_BUCKET no configurado; el backup solo vive en la EC2."
+          fi
+          SCRIPT
+
+      - name: "4 · Migrar (flask db upgrade)"
+        id: migrate
+        if: steps.backup.outcome == 'success'
+        run: |
+          "$REMOTE" APP_DIR HEALTH_URL TARGET <<'SCRIPT'
+          $FLASK db upgrade "$TARGET"
+          echo "Revisión tras migrar: $($FLASK db current 2>/dev/null | awk '{print $1}' | tail -1)"
+          SCRIPT
+
+      - name: "5 · Arrancar app y health check"
+        id: verify
+        if: steps.migrate.outcome == 'success'
+        run: |
+          "$REMOTE" APP_DIR HEALTH_URL SERVICE <<'SCRIPT'
+          sudo systemctl start "$SERVICE"
+          health_check || { echo "La app NO está sana tras migrar."; exit 1; }
+          SCRIPT
+
+      - name: "6 · ROLLBACK: restaurar backup"
+        id: rollback
+        if: failure() && steps.backup.outcome == 'success'
+        run: |
+          echo "::error::Falló la migración o la verificación. Restaurando backup $BK_FILE"
+          "$REMOTE" APP_DIR HEALTH_URL SERVICE BK_FILE <<'SCRIPT'
+          # (a) Detener app
+          sudo systemctl stop "$SERVICE" || true
+
+          # (b) Generar y ejecutar DROP de todo lo que hay en la BD.
+          {
+            echo "SET FOREIGN_KEY_CHECKS=0;"
+            db_exec -N -e "SELECT CONCAT('DROP VIEW IF EXISTS ', CHAR(96), table_name, CHAR(96), ';') FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'VIEW';"
+            db_exec -N -e "SELECT CONCAT('DROP TABLE IF EXISTS ', CHAR(96), table_name, CHAR(96), ';') FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE';"
+            echo "SET FOREIGN_KEY_CHECKS=1;"
+          } | db_exec
+          echo "Esquema limpiado."
+
+          # (c) Restaurar backup
+          gunzip -c "$BK_FILE" | db_exec
+          echo "Backup restaurado. Revisión actual: $($FLASK db current 2>/dev/null | awk '{print $1}' | tail -1)"
+
+          # (d) Arrancar y verificar
+          sudo systemctl start "$SERVICE"
+          health_check || { echo "ATENCIÓN: la app sigue sin estar sana tras el rollback. Intervención manual."; exit 1; }
+          SCRIPT
+
+      - name: "7 · Modo mantenimiento OFF (asegurar app arriba)"
+        if: always() && steps.maint.outcome == 'success'
+        run: |
+          "$REMOTE" APP_DIR HEALTH_URL SERVICE <<'SCRIPT'
+          sudo systemctl start "$SERVICE"
+          echo "Estado final de '$SERVICE': $(systemctl is-active "$SERVICE")"
+          SCRIPT
+
+      - name: "8 · Limpiar backups locales antiguos"
+        if: success() && steps.verify.outcome == 'success'
+        run: |
+          "$REMOTE" APP_DIR HEALTH_URL BACKUP_RETENTION_DAYS <<'SCRIPT'
+          find "$APP_DIR/backups" -name '*.sql.gz' -mtime +"$BACKUP_RETENTION_DAYS" -print -delete
+          SCRIPT
+
+      - name: "9 · Notificar a Slack"
+        if: always() && env.SLACK_WEBHOOK_URL != ''
+        env:
+          JOB_STATUS: ${{ job.status }}
+          PENDING: ${{ steps.check.outputs.pending }}
+          ROLLBACK: ${{ steps.rollback.outcome }}
+        run: |
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ "$DRY_RUN" = "true" ]; then
+            RESULT="dry run (sin cambios)"
+          elif [ "$PENDING" = "false" ]; then
+            RESULT="sin migraciones pendientes"
+          elif [ "$ROLLBACK" = "success" ]; then
+            RESULT="FALLÓ — rollback aplicado correctamente"
+          elif [ "$ROLLBACK" = "failure" ]; then
+            RESULT="FALLÓ y el rollback también falló: revisar YA"
+          else
+            RESULT="$JOB_STATUS"
+          fi
+          TEXT="Migración programada ($ENVIRONMENT / $TARGET): $RESULT — $RUN_URL"
+          jq -n --arg text "$TEXT" '{text: $text}' \
+            | curl -sS -X POST -H 'Content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"

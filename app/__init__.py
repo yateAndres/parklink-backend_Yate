@@ -1,3 +1,4 @@
+# app/__init__.py
 from flask import Flask, jsonify
 from flask_cors import CORS
 from flask_migrate import Migrate
@@ -126,8 +127,11 @@ def create_app(config_extra=None):
         print("🔌 Cliente desconectado del servicio WebSocket")
 
     # ── 7. Ruta de salud ──────────────────────────────────────────────────────
+# ── 7. Ruta de salud ──────────────────────────────────────────────────────
     @app.route("/health", methods=["GET"])
     def health_check():
+        db.session.execute(db.text("SELECT 1"))
+
         return jsonify({
             "status": "online",
             "project": "ParkLink",
