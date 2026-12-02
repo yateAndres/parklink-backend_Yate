@@ -1,3 +1,5 @@
+# This workflow migrates the database in a scheduled manner (weekly) or manually.
+
 name: 03 - Scheduled Migrations
 
 on:
@@ -54,12 +56,12 @@ jobs:
       BACKUP_RETENTION_DAYS: "30"
       S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER }}
 
     steps:
       - name: "0 · Preparar conexión SSH"
         env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
           EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
         run: |
@@ -79,8 +81,9 @@ jobs:
 
           # --- Nombre del backup de ESTA ejecución ---
           BK_FILE="$APP_DIR/backups/scheduled-$(date -u +%Y%m%d-%H%M%S)-run${GITHUB_RUN_ID}.sql.gz"
+          REMOTE="$RUNNER_TEMP/remote.sh"
           echo "BK_FILE=$BK_FILE" >> "$GITHUB_ENV"
-          echo "REMOTE=$RUNNER_TEMP/remote.sh" >> "$GITHUB_ENV"
+          echo "REMOTE=$REMOTE" >> "$GITHUB_ENV"
 
           cat > "$RUNNER_TEMP/prelude.sh" <<'PRELUDE'
           set -euo pipefail
