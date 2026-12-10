@@ -1,4 +1,6 @@
 # Pruebas — ParkLink Back-End
+#
+
 
 Guía para el equipo. Cada integrante tiene **su propia carpeta** y dentro de
 ella separa sus pruebas en `unit/`, `integration/` y `e2e/`.

@@ -128,6 +128,7 @@ docker compose up --build
 ## Documentación
 
 - [Arquitectura del sistema](docs/ARQUITECTURA.md) — diagramas de capas, modelo de datos y flujos.
+- [Despliegue](docs/DESPLIEGUE.md) — diagrama de despliegue, CI/CD, EC2 y flujo de migraciones.
 - [Referencia de la API](docs/API.md) — los 52 endpoints, roles y códigos de respuesta.
 - [Guía de estudio: las 10 pruebas unitarias](docs/GUIA_ESTUDIO_10_PRUEBAS_UNITARIAS_PARKLINK.md) — explica prueba por prueba qué se valida, por qué importa y cómo se ejecuta.
 - [Guía de pruebas para el equipo](tests/README.md) — estructura de carpetas, numeración y convenciones.
